@@ -471,6 +471,7 @@ __all__ = [
     "as_ns",
     "kr",
     "estimate_D_from_kDplus",
+    "make_segments",
     # Re-exported mdsim objects and functions used by notebooks
     "CAContactTrajectoryResult",
     "CondensateResult",
