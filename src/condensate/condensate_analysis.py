@@ -13107,3 +13107,12 @@ def plot_first_passage_times(
     if not datasets:
         raise ValueError("no finite first-passage estimates to plot")
     return plot_errorbar_datasets(datasets, **plot_kwargs)
+
+
+def make_segments(rlpfirst, rlplast, asnfirst, asnlast):
+    segs = {
+        "rlp": [f"P{i:03d}" for i in range(rlpfirst, rlplast + 1)],
+        "asn": [f"P{i:03d}" for i in range(asnfirst, asnlast + 1)],
+    }
+    segall = [f"P{i:03d}" for i in range(rlpfirst, asnlast + 1)]
+    return segs, segall
