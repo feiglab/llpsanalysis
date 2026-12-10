@@ -10543,10 +10543,41 @@ def calculate_translational_msd(
     )
 
 
+def _com_with_centerdist(trajectory: Any, centerdist: Any) -> Any:
+    """Attach external radial-bin coordinates to a temporary COM result."""
+    if not _result_has_field(centerdist, "distance_per_chain_nm"):
+        raise TypeError("centerdist must contain distance_per_chain_nm")
+    if _result_has_field(centerdist, "distance_axes"):
+        axes = _normalize_distance_axes(_result_field(centerdist, "distance_axes"))
+        if axes != "xyz":
+            raise ValueError(
+                "radial translational MSD requires 3D centerdist (distance_axes='xyz')"
+            )
+    if not all(_result_has_field(result, "chain_labels") for result in (trajectory, centerdist)):
+        raise ValueError("COM and centerdist results must both provide chain_labels")
+    positions = np.asarray(_result_field(trajectory, "position_per_chain_nm"))
+    if positions.ndim != 3 or positions.shape[2] != 3:
+        raise ValueError("position_per_chain_nm must have shape (n_chains, n_frames, 3)")
+    distances = _align_filter_array_to_primary(
+        np.asarray(_result_field(centerdist, "distance_per_chain_nm"), dtype=float),
+        filter_result=centerdist,
+        primary_result=trajectory,
+        expected_shape=positions.shape[:2],
+        key="centerdist",
+        field="distance_per_chain_nm",
+    )
+    if is_dataclass(trajectory):
+        return replace(trajectory, distance_per_chain_nm=distances)
+    state = dict(trajectory) if isinstance(trajectory, Mapping) else dict(vars(trajectory))
+    state["distance_per_chain_nm"] = distances
+    return SimpleNamespace(**state)
+
+
 def calculate_radial_translational_msd(
     trajectories: Any,
     delta_t: Any = None,
     *,
+    centerdist: Any = None,
     bins: Union[int, Sequence[float]] = 10,
     value_range: Optional[tuple[float, float]] = (0, 30),
     max_lag_frames: int = 100,
@@ -10561,16 +10592,32 @@ def calculate_radial_translational_msd(
 
     Frame spacing and window selection follow calculate_translational_msd.
     The cached COM coordinates and reference distances are sliced identically.
+
+    ``centerdist`` optionally supplies a separate cached centerdist result
+    or a mapping matching the COM dataset keys (extra keys are ignored).
+    Its 3D ``distance_per_chain_nm`` values override any embedded distances
+    for origin binning only. Chains are aligned by their labels, and full
+    frame counts must match before window selection. The caller must ensure
+    the two caches contain the same source frames in the same order and use
+    the intended distance definition. COM coordinates and reference-motion
+    removal are unchanged, and neither input cache is modified.
     """
     if isinstance(trajectories, Mapping) and not _result_has_field(
         trajectories, "position_per_chain_nm"
     ):
         if not trajectories:
             raise ValueError("trajectory mapping is empty")
+        if centerdist is not None:
+            if not isinstance(centerdist, Mapping):
+                raise TypeError("centerdist must match the trajectory mapping")
+            missing = [key for key in trajectories if key not in centerdist]
+            if missing:
+                raise KeyError(f"centerdist is missing trajectory keys: {missing}")
         return {
             key: calculate_radial_translational_msd(
                 value,
                 delta_t=delta_t,
+                centerdist=None if centerdist is None else centerdist[key],
                 bins=bins,
                 value_range=value_range,
                 max_lag_frames=max_lag_frames,
@@ -10583,6 +10630,8 @@ def calculate_radial_translational_msd(
             )
             for key, value in trajectories.items()
         }
+    if centerdist is not None:
+        trajectories = _com_with_centerdist(trajectories, centerdist)
     selected = _select_com_trajectory(
         trajectories,
         delta_t=delta_t,
