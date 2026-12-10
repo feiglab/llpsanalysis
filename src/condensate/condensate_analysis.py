@@ -13186,7 +13186,7 @@ def plot_first_passage_times(
     In variable mode, hit_fraction is KM P(T <= horizon), not the raw ratio
     n_hits/n_origins. Bins without sufficient follow-up are omitted.
     If any plotted finite estimate lacks a jackknife error, all curves are
-    plotted without error bars (with a warning); no zero error is invented.
+    plotted without error bars; no zero error is invented.
     Use show_uncertainty=False for explicit points-only comparisons.
     """
     mapping = results if isinstance(results, Mapping) else {"data": results}
@@ -13218,12 +13218,6 @@ def plot_first_passage_times(
     if show_uncertainty and any(
         np.any(np.isfinite(v[:, 1]) & ~np.isfinite(v[:, 2])) for v in datasets.values()
     ):
-        warnings.warn(
-            "Some finite estimates have unresolved jackknife errors; plotting all curves without error bars."
-            " Inspect .restricted_stderr_ns or .as_errorbar_dataset() for available errors.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
         show_uncertainty = False
     if not show_uncertainty and plot_kwargs.get("fill_uncertainty", False):
         raise ValueError("fill_uncertainty requires resolved errors and show_uncertainty=True")
