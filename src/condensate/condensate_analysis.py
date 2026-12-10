@@ -6658,6 +6658,12 @@ def calculate(
     chains. Set ``option="intraonly"`` to retain only the same-chain pair or
     ``option="interonly"`` to minimize only over other chains.
 
+    For ``comtraj``, omit ``delta_t`` and time limits to extract a time-independent
+    COM/COG trajectory. Specify ``delta_t`` and time limits later in
+    :func:`calculate_translational_msd` or :func:`calculate_radial_translational_msd`.
+    If time limits are instead supplied here, ``delta_t`` is required and
+    denotes the stored DCD frame spacing before stride, as in the old API.
+
     For ``distmsd1d``, ``selection`` identifies chains and ``pairsel`` uses
     the same 1-atom, multi-atom minimum-distance, or residue-pair syntax as
     ``intrachain``. Its unconditional 1D MSD does not require bins or value_range.
@@ -6839,11 +6845,12 @@ def calculate(
         return _selected_peptide_torsions(all_torsions, pdb, selection)
 
     if calc_key == "comtraj":
-        if delta_t is None:
-            raise ValueError("delta_t (stored-frame spacing in ns) is required for calc='comtraj'")
-        stored_dt_ns = _delta_t_to_ns(delta_t)
-        effective_dt_ns = stored_dt_ns * int(stride)
+        # COM coordinates do not depend on time metadata. Keep the old
+        # extraction-time window/spacing interface for backward compatibility.
+        effective_dt_ns = None if delta_t is None else _delta_t_to_ns(delta_t) * int(stride)
         uses_time = time_start is not None or time_stop is not None
+        if uses_time and effective_dt_ns is None:
+            raise ValueError("delta_t is required for time-based COM trajectory selection")
         if uses_time and (int(frame_start) != 0 or frame_stop is not None):
             raise ValueError("use either time_start/time_stop or frame_start/frame_stop")
         first, last = int(frame_start), frame_stop
@@ -7416,6 +7423,8 @@ def _get_values_serial(
     }
     calc_key = str(calc).strip().lower().replace("-", "_")
     is_comtraj = calc_key in {"comtraj", "com_trajectory", "chain_com", "translational_trajectory"}
+    if is_comtraj and delta_t is None and (time_start is not None or time_stop is not None):
+        raise ValueError("delta_t is required for time-based COM trajectory selection")
     is_peptide_torsions = calc_key in {"peptide_torsions", "peptidetorsions", "torsion", "torsions"}
     is_segment_distances = calc_key in {
         "segment_distances",
@@ -7525,6 +7534,11 @@ def _get_values_serial(
                 cache_calc_label += ".relative" if remove_reference_motion else ".lab"
                 cache_calc_label += ".whole" if not unwrap_within_frame else ".atomunwrap"
                 cache_calc_label += f".{mode}"
+                if delta_t is None:
+                    # Never accidentally load a legacy time-trimmed COM cache.
+                    # Also distinguish untimed extraction strides/frame windows.
+                    stop_label = "end" if frame_stop is None else str(frame_stop)
+                    cache_calc_label += f".untimed.s{stride}.f{frame_start}-{stop_label}"
 
             cache_file = results_dir / (
                 f"{_filename_component(set_name)}."
@@ -7737,6 +7751,10 @@ def get_values(
     use overwrite=True or a new tag after replacing trajectory file contents.
     Specify pbc=False for whole chains (the general wrapper default is True).
     Memory caps apply per simulation; parallel sets multiply peak usage.
+
+    ``calc="comtraj"`` can omit ``delta_t`` and time limits to cache coordinates
+    for later MSD time selection. Untimed caches have distinct filenames
+    (including stride/frame limits) so legacy time-trimmed caches are not reused.
 
     ``calc="peptide-torsions"`` returns one mdsim PeptideTorsionResult per
     set/group with only the selected physical chains. Radians are the default.
@@ -10413,23 +10431,114 @@ def plot_contact_diffusion_triangles(
 # --- Notebook-facing translational diffusion analysis ---------------------------
 
 
+def _select_com_trajectory(
+    trajectory: Any,
+    *,
+    delta_t: Any = None,
+    frame_start: Optional[int] = None,
+    frame_stop: Optional[int] = None,
+    time_start: Any = None,
+    time_stop: Any = None,
+) -> Any:
+    """Select a contiguous cached COM window and attach its frame spacing."""
+    if delta_t is None and _result_has_field(trajectory, "dt_ns"):
+        delta_t = _result_field(trajectory, "dt_ns")
+    if delta_t is None:
+        raise ValueError("delta_t is required for a COM trajectory without time metadata")
+    dt_ns = _delta_t_to_ns(delta_t)
+
+    positions = np.asarray(_result_field(trajectory, "position_per_chain_nm"))
+    if positions.ndim != 3 or positions.shape[2] != 3:
+        raise ValueError("position_per_chain_nm must have shape (n_chains, n_frames, 3)")
+    start, stop = _resolve_frame_slice(
+        positions.shape[1],
+        frame_start=frame_start,
+        frame_stop=frame_stop,
+        time_start=time_start,
+        time_stop=time_stop,
+        delta_t=dt_ns,
+    )
+    if stop - start < 2:
+        raise ValueError("selected COM trajectory window requires at least two frames")
+
+    updates: dict[str, Any] = {
+        "position_per_chain_nm": positions[:, start:stop, :],
+        "n_frames": stop - start,
+        "dt_ns": dt_ns,
+    }
+    # Slice all time-dependent metadata consistently, without modifying the
+    # cached original or unwrapping coordinates a second time.
+    for field in ("absolute_position_per_chain_nm", "distance_per_chain_nm"):
+        if _result_has_field(trajectory, field):
+            value = _result_field(trajectory, field)
+            if value is not None:
+                updates[field] = np.asarray(value)[:, start:stop, ...]
+    for field in ("reference_center_unwrapped_nm", "reference_center_nm", "box_lengths_nm"):
+        if _result_has_field(trajectory, field):
+            value = _result_field(trajectory, field)
+            if value is not None:
+                updates[field] = np.asarray(value)[start:stop, ...]
+
+    if is_dataclass(trajectory):
+        return replace(trajectory, **updates)
+    # Support portable-cache namespace fallbacks and dictionary results.
+    state = dict(trajectory) if isinstance(trajectory, Mapping) else dict(vars(trajectory))
+    state.update(updates)
+    return SimpleNamespace(**state)
+
+
 def calculate_translational_msd(
     trajectories: Any,
+    delta_t: Any = None,
     *,
     max_lag_frames: Optional[int] = 200,
     n_jobs: int = 1,
     block_chains: int = 16,
+    frame_start: Optional[int] = None,
+    frame_stop: Optional[int] = None,
+    time_start: Any = None,
+    time_stop: Any = None,
 ) -> Any:
-    """MSDs for a cached ``get_values(..., calc='comtraj')`` result or mapping."""
-    if isinstance(trajectories, Mapping) and not hasattr(trajectories, "position_per_chain_nm"):
+    """Calculate MSDs from cached COM trajectories, preserving mapping keys.
+
+    Numeric times are in ns; OpenMM time quantities are also accepted.
+    ``delta_t`` is the actual spacing between cached frames (after any DCD
+    stride), and overrides the cached spacing when supplied. If omitted,
+    the old cached ``dt_ns`` metadata is used if present.
+
+    Select either frame_start/frame_stop or time_start/time_stop relative
+    to the first cached frame (t=0). Stop limits are exclusive. Both endpoints
+    of every MSD displacement must lie within the selected window.
+    """
+    if isinstance(trajectories, Mapping) and not _result_has_field(
+        trajectories, "position_per_chain_nm"
+    ):
+        if not trajectories:
+            raise ValueError("trajectory mapping is empty")
         return {
             key: calculate_translational_msd(
-                value, max_lag_frames=max_lag_frames, n_jobs=n_jobs, block_chains=block_chains
+                value,
+                delta_t=delta_t,
+                max_lag_frames=max_lag_frames,
+                n_jobs=n_jobs,
+                block_chains=block_chains,
+                frame_start=frame_start,
+                frame_stop=frame_stop,
+                time_start=time_start,
+                time_stop=time_stop,
             )
             for key, value in trajectories.items()
         }
-    return translational_msd_from_trajectories(
+    selected = _select_com_trajectory(
         trajectories,
+        delta_t=delta_t,
+        frame_start=frame_start,
+        frame_stop=frame_stop,
+        time_start=time_start,
+        time_stop=time_stop,
+    )
+    return translational_msd_from_trajectories(
+        selected,
         max_lag_frames=max_lag_frames,
         n_jobs=n_jobs,
         block_chains=block_chains,
@@ -10438,28 +10547,54 @@ def calculate_translational_msd(
 
 def calculate_radial_translational_msd(
     trajectories: Any,
+    delta_t: Any = None,
     *,
     bins: Union[int, Sequence[float]] = 10,
     value_range: Optional[tuple[float, float]] = (0, 30),
     max_lag_frames: int = 100,
     origin_stride: int = 1,
     min_origins_per_chain: int = 5,
+    frame_start: Optional[int] = None,
+    frame_stop: Optional[int] = None,
+    time_start: Any = None,
+    time_stop: Any = None,
 ) -> Any:
-    """Initial-radius-conditioned MSDs, preserving dataset mapping keys."""
-    if isinstance(trajectories, Mapping) and not hasattr(trajectories, "position_per_chain_nm"):
+    """Initial-radius-conditioned MSDs, preserving dataset mapping keys.
+
+    Frame spacing and window selection follow calculate_translational_msd.
+    The cached COM coordinates and reference distances are sliced identically.
+    """
+    if isinstance(trajectories, Mapping) and not _result_has_field(
+        trajectories, "position_per_chain_nm"
+    ):
+        if not trajectories:
+            raise ValueError("trajectory mapping is empty")
         return {
             key: calculate_radial_translational_msd(
                 value,
+                delta_t=delta_t,
                 bins=bins,
                 value_range=value_range,
                 max_lag_frames=max_lag_frames,
                 origin_stride=origin_stride,
                 min_origins_per_chain=min_origins_per_chain,
+                frame_start=frame_start,
+                frame_stop=frame_stop,
+                time_start=time_start,
+                time_stop=time_stop,
             )
             for key, value in trajectories.items()
         }
-    return radial_translational_msd_from_trajectories(
+    selected = _select_com_trajectory(
         trajectories,
+        delta_t=delta_t,
+        frame_start=frame_start,
+        frame_stop=frame_stop,
+        time_start=time_start,
+        time_stop=time_stop,
+    )
+    return radial_translational_msd_from_trajectories(
+        selected,
         bins=bins,
         value_range=value_range,
         max_lag_frames=max_lag_frames,
