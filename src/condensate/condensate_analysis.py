@@ -7366,7 +7366,13 @@ def _get_values_serial(
     existence is checked only when a calculation must actually be performed.
     Because the filename does not encode every calculation parameter, use a
     distinct ``tag`` or ``overwrite=True`` after changing selections, cutoffs,
-    frame ranges, ``selection_atom_name``, or other analysis settings. The
+    frame ranges, ``selection_atom_name``, or other analysis settings.
+
+    For ``calc="comtraj"``, cache filenames use only ``comtraj`` and the
+    user-supplied ``tag``. No geometry, time, stride, or frame-window suffixes
+    are appended. Use a distinct tag or ``overwrite=True`` when extraction
+    settings change.
+
     For ``calc="distmsd"``, ``segs`` supplies the StructureSelector-compatible
     chain selection and ``pairsel`` supplies the ordered two-atom selection. The
     returned mapping uses the same ``<set>_<group>`` keys as the other analyses.
@@ -7511,7 +7517,7 @@ def _get_values_serial(
                 or (is_centerdist and distance_axes_name != "xyz")
             ):
                 cache_calc_label = f"{cache_calc_label}.{distance_axes_name}"
-            if uses_reference_geometry:
+            if uses_reference_geometry and not is_comtraj:
                 cache_calc_label = f"{cache_calc_label}.{reference_image_mode_name}"
             if is_residuedensity:
                 reference_atom = (
@@ -7530,15 +7536,6 @@ def _get_values_serial(
                     cache_calc_label += f".{reference_atom}.{mode}"
                 else:
                     cache_calc_label += f".ref-{reference_atom}.site-{actual_site}.{mode}"
-            if is_comtraj:
-                cache_calc_label += ".relative" if remove_reference_motion else ".lab"
-                cache_calc_label += ".whole" if not unwrap_within_frame else ".atomunwrap"
-                cache_calc_label += f".{mode}"
-                if delta_t is None:
-                    # Never accidentally load a legacy time-trimmed COM cache.
-                    # Also distinguish untimed extraction strides/frame windows.
-                    stop_label = "end" if frame_stop is None else str(frame_stop)
-                    cache_calc_label += f".untimed.s{stride}.f{frame_start}-{stop_label}"
 
             cache_file = results_dir / (
                 f"{_filename_component(set_name)}."
@@ -7753,8 +7750,9 @@ def get_values(
     Memory caps apply per simulation; parallel sets multiply peak usage.
 
     ``calc="comtraj"`` can omit ``delta_t`` and time limits to cache coordinates
-    for later MSD time selection. Untimed caches have distinct filenames
-    (including stride/frame limits) so legacy time-trimmed caches are not reused.
+    for later MSD time selection. COM trajectory caches use the filename
+    ``set.group.comtraj<tag>.pkl`` without automatic parameter suffixes.
+    Use a distinct ``tag`` or ``overwrite=True`` when extraction settings change.
 
     ``calc="peptide-torsions"`` returns one mdsim PeptideTorsionResult per
     set/group with only the selected physical chains. Radians are the default.
