@@ -13174,7 +13174,7 @@ def plot_first_passage_times(
     time_unit: str = "us",
     min_origins: int = 1,
     show_uncertainty: bool = True,
-    warn_horizon_mismatch: bool = True,
+    warn_horizon_mismatch: bool = False,
     **plot_kwargs: Any,
 ) -> tuple[plt.Figure, plt.Axes]:
     """Plot a FirstPassageResult or label -> result mapping using plot_errorbar_datasets.
@@ -13184,8 +13184,8 @@ def plot_first_passage_times(
     are forwarded. Time conversion applies to y and errors, not x distances.
     For a fair restricted-mean comparison use the same physical integration
     horizon and target for all curves unless intentionally comparing targets.
-    Set warn_horizon_mismatch=False to suppress the warning for intentionally
-    different horizons; this does not change the estimates.
+    Horizon-mismatch warnings are disabled by default. Set
+    warn_horizon_mismatch=True to enable them; this does not change the estimates.
     In variable mode, hit_fraction is KM P(T <= horizon), not the raw ratio
     n_hits/n_origins. Bins without sufficient follow-up are omitted.
     If any plotted finite estimate lacks a jackknife error, all curves are
